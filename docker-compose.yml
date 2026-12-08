@@ -3,4 +3,14 @@ services:
     build: .
     ports:
       - "8000:8000"
+    environment:
+      # 本地演练可选：BATCH_GATE=arm 时启动后首批送批会在发布前挂起，
+      # 用 POST /api/debug/batch/resume 或页面“恢复送批”继续。默认 off。
+      - BATCH_GATE=${BATCH_GATE:-off}
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/status', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s

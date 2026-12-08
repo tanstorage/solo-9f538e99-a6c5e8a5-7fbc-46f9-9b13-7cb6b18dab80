@@ -35,13 +35,9 @@ class Scenario:
         self.batch_size = int(batch_size)
         self.sent = 0
 
-    def next_batch(self) -> list[dict]:
-        """产出下一批帧；返回空列表表示样例已全部送完。"""
-        if self.sent >= self.total:
-            return []
-        end = min(self.sent + self.batch_size, self.total)
+    def _build_batch(self, start: int, end: int) -> list[dict]:
         frames = []
-        for i in range(self.sent, end):
+        for i in range(start, end):
             dropped = i in DROPS
             frames.append(
                 {
@@ -50,7 +46,25 @@ class Scenario:
                     "values": None if dropped else true_value(i).tolist(),
                 }
             )
-        self.sent = end
+        return frames
+
+    def peek_next_batch(self) -> list[dict]:
+        """生成下一批帧但**不推进** ``sent``（批量事务认领用）。
+
+        配合引擎的原子发布：整批成功发布后由服务层把 ``sent`` 推进到
+        ``sent + len(frames)``；失败则进度保持不变，可整批重送。
+        返回空列表表示样例已全部送完。
+        """
+        if self.sent >= self.total:
+            return []
+        end = min(self.sent + self.batch_size, self.total)
+        return self._build_batch(self.sent, end)
+
+    def next_batch(self) -> list[dict]:
+        """产出下一批帧并推进 ``sent``；返回空列表表示样例已全部送完。"""
+        frames = self.peek_next_batch()
+        if frames:
+            self.sent += len(frames)
         return frames
 
     @property

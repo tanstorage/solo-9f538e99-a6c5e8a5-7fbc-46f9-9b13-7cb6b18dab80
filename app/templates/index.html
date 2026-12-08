@@ -46,7 +46,7 @@
 <body>
 <header>
   <h1>振动监测漏帧补算演练台</h1>
-  <p>漏帧先以零向量判分；实测值逐帧补交后按步限补算，追齐已接收帧才一并更新分数与告警。RNN 权重固定（NumPy）。</p>
+  <p>批量收帧整批校验、影子判分后原子发布（帧列表/隐状态/分数/告警/样例进度一起更新），并发送批帧号连续不重叠；漏帧先以零向量判分，实测值补交后按步限补算追齐提交。RNN 权重固定（NumPy）。</p>
 </header>
 <main>
   <div>
@@ -61,6 +61,11 @@
         <button id="btnLoad">载入样例</button>
         <button id="btnBatch">送入一批</button>
         <button class="ghost" id="btnReset">重置</button>
+      </div>
+      <div class="row" style="margin-top:6px">
+        <button class="ghost" id="btnGatePause" title="布防后，下一批在整批判分完成、原子发布前挂起">⏸ 暂停下一批</button>
+        <button class="ghost" id="btnGateResume">▶ 恢复送批</button>
+        <span id="gateState" class="mono" style="font-size:12px;color:var(--muted)"></span>
       </div>
       <div style="margin-top:6px">
         <button id="btnStep">推进一步</button>
@@ -137,17 +142,32 @@ function say(el, text, bad = false) {
 function fmtScores(s) { return Number(s).toFixed(3); }
 function fmtList(a) { return a && a.length ? a.join(", ") : "—"; }
 
+function gateText(g) {
+  if (!g) return "";
+  if (g.paused && g.batch) {
+    const b = g.batch;
+    return `● 一批已挂起：帧号 ${b.indices[0]}–${b.indices[b.indices.length - 1]}（${b.count} 帧，尚未发布）`;
+  }
+  if (g.armed) return "◌ 已布防：下一批将在发布前暂停";
+  return "闸门正常（批处理不暂停）";
+}
+
 function render(st) {
   if (!st) return;
   $("threshold").value = st.threshold;
   $("maxStep").value = st.max_step;
   const sess = st.session;
+  const batches = st.batches || [];
+  const lastBatch = batches[batches.length - 1];
+  $("gateState").textContent = gateText(st.gate);
   $("stat").innerHTML = `
-    <span>已接收帧</span><b>${st.frame_count}</b>
+    <span>已发布帧</span><b>${st.frame_count}</b>
+    <span>收帧批次（原子发布）</span><b>${batches.length} 批${lastBatch ? `；最近帧号 [${lastBatch.base}, ${lastBatch.base + lastBatch.count})` : ""}</b>
     <span>样例进度</span><b>${st.scenario ? st.scenario.sent + " / " + st.scenario.total + (st.scenario.exhausted ? "（送完）" : "") : "未载入"}</b>
     <span>漏帧（未补）</span><b class="mono">${fmtList(st.missing)}</b>
     <span>待生效补交</span><b class="mono">${fmtList(st.pending)}</b>
     <span>补算进度</span><b>${sess ? `游标 ${sess.cursor} / 目标 ${sess.target}（起点 ${sess.start}，已补 ${sess.recomputed} 帧）` : "无进行中补算"}</b>
+    <span>批量暂停闸门</span><b>${gateText(st.gate)}</b>
     <span>历史隐状态缓存</span><b class="mono">${st.cache_bytes} 字节（${st.frame_count} 帧 × ${st.hidden} 维 × 8B）</b>
     <span>补算影子缓存</span><b class="mono">${st.shadow_bytes} 字节</b>
     <span>失败注入</span><b>${st.fail_next ? "⚠ 下一步将失败" : "未注入"}</b>`;
@@ -184,9 +204,29 @@ $("btnLoad").onclick = () => run(async () => {
 });
 $("btnBatch").onclick = () => run(async () => {
   const st = await api("/api/ingest_batch", "POST");
-  say($("msg"), `已送入 ${st.ingested.length} 帧（漏帧以零向量判分）。`);
+  const b = st.batch || { indices: st.ingested.map(r => r.index) };
+  const alertN = st.ingested.filter(r => r.alert).length;
+  say($("msg"), `整批 ${st.ingested.length} 帧判分成功并一起发布；回执帧号 ` +
+    `${b.indices[0]}–${b.indices[b.indices.length - 1]}（连续、互不重叠），本批告警 ${alertN} 帧。`);
   return st;
 });
+$("btnGatePause").onclick = () => run(async () => {
+  const r = await api("/api/debug/batch/pause", "POST");
+  say($("msg"), r.message || "已布防：下一批将在发布前暂停。");
+  return api("/api/status");
+});
+$("btnGateResume").onclick = () => run(async () => {
+  const r = await api("/api/debug/batch/resume", "POST");
+  say($("msg"), r.message || "已恢复挂起的送批判分。");
+  return api("/api/status");
+});
+// 轻量轮询闸门状态，使“一批挂起”在页面上实时可见（不触碰其它表单）。
+setInterval(async () => {
+  try {
+    const r = await api("/api/debug/batch");
+    $("gateState").textContent = gateText(r.gate);
+  } catch (_) { /* 页面离线时静默 */ }
+}, 1500);
 $("btnConfig").onclick = () => run(async () => {
   const st = await api("/api/config", "POST",
     { threshold: +$("threshold").value, max_step: +$("maxStep").value });
