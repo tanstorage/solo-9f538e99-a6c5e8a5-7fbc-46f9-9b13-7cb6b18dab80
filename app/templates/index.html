@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>振动监测漏帧补算演练</title>
+<style>
+  :root { --fg:#1c2733; --muted:#6b7a89; --line:#d7dee6; --accent:#0b6bcb;
+          --ok:#0a7d4f; --bad:#c0392b; --warn:#b9770e; --bg:#f4f6f9; }
+  * { box-sizing: border-box; }
+  body { font-family: "PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+         margin:0; background:var(--bg); color:var(--fg); }
+  header { background:#12324f; color:#fff; padding:12px 20px; }
+  header h1 { font-size:18px; margin:0; }
+  header p { margin:4px 0 0; font-size:12px; color:#b9cbdd; }
+  main { display:grid; grid-template-columns: 340px 1fr; gap:14px; padding:14px 20px; }
+  section { background:#fff; border:1px solid var(--line); border-radius:8px;
+            padding:12px 14px; margin-bottom:14px; }
+  h2 { font-size:14px; margin:0 0 10px; border-left:4px solid var(--accent); padding-left:8px; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:5px;
+           padding:6px 12px; margin:2px 4px 2px 0; cursor:pointer; font-size:13px; }
+  button.ghost { background:#eef2f7; color:var(--fg); border:1px solid var(--line); }
+  button.danger { background:var(--bad); }
+  button:hover { filter:brightness(1.08); }
+  input { padding:5px 7px; border:1px solid var(--line); border-radius:5px; font-size:13px; }
+  input[type=number] { width:76px; }
+  label { font-size:13px; color:var(--muted); display:block; margin:6px 0 2px; }
+  .row { display:flex; flex-wrap:wrap; align-items:end; gap:8px; }
+  .msg { min-height:20px; font-size:13px; margin:6px 0; }
+  .msg.err { color:var(--bad); } .msg.good { color:var(--ok); }
+  table { border-collapse:collapse; width:100%; font-size:12.5px; }
+  th,td { border:1px solid var(--line); padding:3px 7px; text-align:center; }
+  th { background:#eef2f7; }
+  tr.alert td { background:#fdecea; }
+  tr.missing td { color:var(--warn); }
+  tr.pending td { background:#fff8e1; }
+  .pill { display:inline-block; border-radius:10px; padding:1px 9px; font-size:12px; margin:1px 3px; }
+  .pill.add { background:#e6f6ee; color:var(--ok); border:1px solid #9fd8bb; }
+  .pill.del { background:#fdecea; color:var(--bad); border:1px solid #f0b4ac; }
+  .pill.cur { background:#eaf2fb; color:var(--accent); border:1px solid #a9c8ec; }
+  .stat { display:grid; grid-template-columns:auto 1fr; gap:3px 12px; font-size:13px; }
+  .stat b { font-weight:600; }
+  .mono { font-family:ui-monospace,Consolas,monospace; }
+  .frames-wrap { max-height:340px; overflow:auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>振动监测漏帧补算演练台</h1>
+  <p>漏帧先以零向量判分；实测值逐帧补交后按步限补算，追齐已接收帧才一并更新分数与告警。RNN 权重固定（NumPy）。</p>
+</header>
+<main>
+  <div>
+    <section>
+      <h2>① 演练控制</h2>
+      <div class="row">
+        <div><label>告警门限</label><input id="threshold" type="number" step="0.01" value="0.75"></div>
+        <div><label>每步最多补算帧数</label><input id="maxStep" type="number" min="1" value="4"></div>
+        <button class="ghost" id="btnConfig">应用设置</button>
+      </div>
+      <div style="margin-top:8px">
+        <button id="btnLoad">载入样例</button>
+        <button id="btnBatch">送入一批</button>
+        <button class="ghost" id="btnReset">重置</button>
+      </div>
+      <div style="margin-top:6px">
+        <button id="btnStep">推进一步</button>
+        <button class="danger" id="btnFail">模拟下一步失败</button>
+        <button class="ghost" id="btnVerify">从头校验</button>
+      </div>
+      <div class="msg" id="msg"></div>
+    </section>
+
+    <section>
+      <h2>② 补交实测值（一次一帧）</h2>
+      <div class="row">
+        <div><label>帧号</label><input id="bfIndex" type="number" min="0" value=""></div>
+        <button class="ghost" id="btnTruth">从样例取实测值</button>
+      </div>
+      <label>实测值（4 维，逗号分隔）</label>
+      <input id="bfValues" type="text" style="width:100%" placeholder="如 0.12,-0.83,2.40,0.05">
+      <div style="margin-top:6px"><button id="btnBackfill">补交这一帧</button></div>
+      <div class="msg" id="bfMsg"></div>
+    </section>
+
+    <section>
+      <h2>③ 运行状态</h2>
+      <div class="stat" id="stat"></div>
+    </section>
+  </div>
+
+  <div>
+    <section>
+      <h2>④ 告警看板</h2>
+      <div style="font-size:13px;margin-bottom:8px">当前告警帧：<span id="curAlerts" class="mono">—</span></div>
+      <div id="lastCommit" style="font-size:13px"></div>
+      <div class="frames-wrap" style="margin-top:8px;max-height:160px">
+        <table id="commitTable">
+          <thead><tr><th>批次</th><th>区间</th><th>实际补算帧数</th><th>新增告警</th><th>撤回告警</th><th>补交帧</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section>
+      <h2>⑤ 帧序列（已提交视图）</h2>
+      <div class="frames-wrap">
+        <table id="frameTable">
+          <thead><tr><th>帧号</th><th>状态</th><th>分数</th><th>告警</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+async function api(path, method = "GET", body = null) {
+  const opt = { method, headers: { "Content-Type": "application/json" } };
+  if (body) opt.body = JSON.stringify(body);
+  const resp = await fetch(path, opt);
+  const data = await resp.json().catch(() => ({ ok: false, error: "响应解析失败" }));
+  if (!resp.ok || data.ok === false) {
+    const err = new Error(data.error || ("HTTP " + resp.status));
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+function say(el, text, bad = false) {
+  el.textContent = text || "";
+  el.className = "msg " + (bad ? "err" : "good");
+}
+
+function fmtScores(s) { return Number(s).toFixed(3); }
+function fmtList(a) { return a && a.length ? a.join(", ") : "—"; }
+
+function render(st) {
+  if (!st) return;
+  $("threshold").value = st.threshold;
+  $("maxStep").value = st.max_step;
+  const sess = st.session;
+  $("stat").innerHTML = `
+    <span>已接收帧</span><b>${st.frame_count}</b>
+    <span>样例进度</span><b>${st.scenario ? st.scenario.sent + " / " + st.scenario.total + (st.scenario.exhausted ? "（送完）" : "") : "未载入"}</b>
+    <span>漏帧（未补）</span><b class="mono">${fmtList(st.missing)}</b>
+    <span>待生效补交</span><b class="mono">${fmtList(st.pending)}</b>
+    <span>补算进度</span><b>${sess ? `游标 ${sess.cursor} / 目标 ${sess.target}（起点 ${sess.start}，已补 ${sess.recomputed} 帧）` : "无进行中补算"}</b>
+    <span>历史隐状态缓存</span><b class="mono">${st.cache_bytes} 字节（${st.frame_count} 帧 × ${st.hidden} 维 × 8B）</b>
+    <span>补算影子缓存</span><b class="mono">${st.shadow_bytes} 字节</b>
+    <span>失败注入</span><b>${st.fail_next ? "⚠ 下一步将失败" : "未注入"}</b>`;
+  $("curAlerts").innerHTML = st.alerts.length
+    ? st.alerts.map(i => `<span class="pill cur">${i}</span>`).join("") : "（无）";
+  const commits = st.commits || [];
+  const last = commits[commits.length - 1];
+  $("lastCommit").innerHTML = last
+    ? `最近提交（第 ${commits.length} 批，区间 [${last.start}, ${last.end})，实际补算 <b>${last.recomputed}</b> 帧）：` +
+      `<br>新增告警：${last.added.length ? last.added.map(i => `<span class="pill add">+${i}</span>`).join("") : "无"}` +
+      `<br>撤回告警：${last.retracted.length ? last.retracted.map(i => `<span class="pill del">−${i}</span>`).join("") : "无"}`
+    : "尚无补算提交。";
+  document.querySelector("#commitTable tbody").innerHTML = commits.map((c, k) =>
+    `<tr><td>${k + 1}</td><td>[${c.start}, ${c.end})</td><td>${c.recomputed}</td>` +
+    `<td>${fmtList(c.added)}</td><td>${fmtList(c.retracted)}</td><td>${fmtList(c.corrected)}</td></tr>`).join("");
+  document.querySelector("#frameTable tbody").innerHTML = (st.frames || []).map(f => {
+    const cls = f.alert ? "alert" : (f.pending ? "pending" : (f.missing ? "missing" : ""));
+    const state = f.pending ? "漏帧·待生效" : (f.missing ? "漏帧·零向量" : "实测");
+    return `<tr class="${cls}"><td>${f.index}</td><td>${state}</td>` +
+           `<td class="mono">${fmtScores(f.score)}</td><td>${f.alert ? "⚠ 告警" : ""}</td></tr>`;
+  }).join("");
+}
+
+async function run(fn, msgEl = $("msg")) {
+  try { const st = await fn(); render(st); return st; }
+  catch (e) { say(msgEl, e.message, true); if (e.data && e.data.frames) render(e.data); throw e; }
+}
+
+$("btnLoad").onclick = () => run(async () => {
+  const st = await api("/api/load_sample", "POST",
+    { threshold: +$("threshold").value, max_step: +$("maxStep").value });
+  say($("msg"), "样例已载入，点“送入一批”开始送帧。");
+  return st;
+});
+$("btnBatch").onclick = () => run(async () => {
+  const st = await api("/api/ingest_batch", "POST");
+  say($("msg"), `已送入 ${st.ingested.length} 帧（漏帧以零向量判分）。`);
+  return st;
+});
+$("btnConfig").onclick = () => run(async () => {
+  const st = await api("/api/config", "POST",
+    { threshold: +$("threshold").value, max_step: +$("maxStep").value });
+  say($("msg"), "设置已应用。");
+  return st;
+});
+$("btnStep").onclick = () => run(async () => {
+  const st = await api("/api/step", "POST");
+  if (st.commit) {
+    say($("msg"), `补算追齐并提交：实际补算 ${st.commit.recomputed} 帧，新增 ${st.commit.added.length} 条、撤回 ${st.commit.retracted.length} 条告警。`);
+  } else if (st.done) {
+    say($("msg"), st.message || "没有待补算的帧。");
+  } else {
+    say($("msg"), `本步补算 ${st.recomputed} 帧，游标 ${st.cursor}/${st.target}。`);
+  }
+  return st;
+}).catch(() => say($("msg"), "本步失败（模拟注入）：旧结果已保留，可重试。", true));
+$("btnFail").onclick = () => run(async () => {
+  const st = await api("/api/fail_next", "POST");
+  say($("msg"), "已注入：下一次“推进一步”将失败。");
+  return st;
+});
+$("btnVerify").onclick = () => run(async () => {
+  const st = await api("/api/verify");
+  say($("msg"), st.match
+    ? `校验通过：与更正后序列从头推理一致（隐状态最大偏差 ${st.max_state_diff.toExponential(2)}，分数最大偏差 ${st.max_score_diff.toExponential(2)}）。`
+    : `校验不一致！隐状态偏差 ${st.max_state_diff}，分数偏差 ${st.max_score_diff}`, !st.match);
+  return api("/api/status");
+});
+$("btnReset").onclick = () => run(async () => {
+  const st = await api("/api/reset", "POST");
+  say($("msg"), "已重置。"); say($("bfMsg"), "");
+  return st;
+});
+$("btnTruth").onclick = () => run(async () => {
+  const idx = +$("bfIndex").value;
+  const st = await api("/api/truth/" + idx);
+  $("bfValues").value = st.values.map(v => (+v).toFixed(6)).join(",");
+  say($("bfMsg"), `已填入帧 ${idx} 的样例实测值。`);
+  return api("/api/status");
+}, $("bfMsg"));
+$("btnBackfill").onclick = () => run(async () => {
+  const idx = +$("bfIndex").value;
+  const vals = $("bfValues").value.split(",").map(s => parseFloat(s.trim())).filter(v => !isNaN(v));
+  const st = await api("/api/backfill", "POST", { index: idx, values: vals });
+  say($("bfMsg"), `帧 ${idx} 实测值已登记（待生效），点“推进一步”开始补算。`);
+  return st;
+}, $("bfMsg"));
+
+render(null);
+api("/api/status").then(render).catch(() => {});
+</script>
+</body>
+</html>
